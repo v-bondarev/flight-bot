@@ -238,3 +238,23 @@ def test_one_broken_row_does_not_hide_the_board(junk):
 def test_delayed_words_of_all_boards(status):
     now = datetime(2026, 12, 27, 11, 20, tzinfo=timezone.utc)
     assert countdown(one("DP330", "arrival", status=status), now).startswith("До прилёта")
+
+
+def test_status_flapping_does_not_repeat_finish_push():
+    from flight_bot.poller import keep_known
+    leaving = one("DP323", status="Отправляется")
+    delayed = keep_known(leaving, one("DP323", status="Задержан"))
+    changes = diff_snapshots(delayed, keep_known(delayed, one("DP323", status="Отправляется")))
+    assert not any("закончилась" in x for x in changes)
+
+
+def test_dme_gate_survives_reserve_source():
+    import dataclasses
+
+    from flight_bot.poller import keep_known
+    reserve = dataclasses.replace(one("DP323"), source="airlabs", gate="12")
+    assert keep_known(reserve, dataclasses.replace(reserve, source="dme.ru", gate="")).gate == "12"
+
+
+def test_stale_boarding_window_has_no_negative_minutes():
+    assert one("EY858", time="12:45").boarding.start_min == ""

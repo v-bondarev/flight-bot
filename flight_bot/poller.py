@@ -82,19 +82,21 @@ def expiry_message(row: sqlite3.Row, seen: bool) -> str:
 def keep_known(prev: FlightSnapshot, curr: FlightSnapshot) -> FlightSnapshot:
     """Не терять то, что табло уже показало, а потом скрыло: иначе возвращение
     пришло бы повторным пушем."""
-    if prev.source != curr.source or curr.departure.fact:
+    if curr.departure.fact:
         return curr
     if curr.source == "dme.ru" and prev.gate and not curr.gate:
         # Бегущая строка табло показывает выход не на каждом опросе.
         return dataclasses.replace(curr, gate=prev.gate)
-    if curr.source == "aer.aero" and curr.direction == "departure":
+    if curr.source == prev.source == "aer.aero" and curr.direction == "departure":
         # Фазы у Сочи видны только из статуса: «Регистрация» → «Задержан» → «Регистрация».
         return dataclasses.replace(
             curr,
             checkin=dataclasses.replace(
-                curr.checkin, start_fact=curr.checkin.start_fact or prev.checkin.start_fact),
+                curr.checkin, start_fact=curr.checkin.start_fact or prev.checkin.start_fact,
+                finish_fact=curr.checkin.finish_fact or prev.checkin.finish_fact),
             boarding=dataclasses.replace(
-                curr.boarding, start_fact=curr.boarding.start_fact or prev.boarding.start_fact))
+                curr.boarding, start_fact=curr.boarding.start_fact or prev.boarding.start_fact,
+                finish_fact=curr.boarding.finish_fact or prev.boarding.finish_fact))
     return curr
 
 

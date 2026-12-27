@@ -154,7 +154,8 @@ def build(item: dict, wanted: str, direction: str) -> Optional[FlightSnapshot]:
                           finish_fact=_iso(finish) if leaving else None)
         boarding = Boarding(start_fact=_iso(gate_open) if on_board else None,
                             finish_fact=_iso(gate_shut) if leaving else None,
-                            start_min=str(int((at - gate_open).total_seconds() // 60)) if gate_open else "")
+                            start_min=str(int((at - gate_open).total_seconds() // 60))
+                            if gate_open and gate_open < at else "")
         legs = own, _other_side(iata, item.get("timeArrival"), plan, before=False)
     else:
         legs = _other_side(iata, item.get("timeDepartureold") or item.get("timeDeparture"), plan, before=True), own
