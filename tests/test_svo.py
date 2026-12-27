@@ -1,6 +1,10 @@
 """Парсер табло SVO на боевой фикстуре (рейс SU2128, вылет)."""
+import asyncio
 import json
 from pathlib import Path
+
+import httpx
+import pytest
 
 from flight_bot.sources import svo
 
@@ -88,14 +92,51 @@ def test_parse_normalises_spacing_and_case():
     assert svo.parse(_payload(), "su 2128", "departure")
 
 
+def _su010_item():
+    return {"co": {"code": "SU", "name": "Аэрофлот"}, "flt": "010",
+            "dat": "2026-12-28T00:00:00+03:00", "t_st": "2026-12-28T09:20:00+03:00",
+            "mar1": {"iata": "SVO", "city": "Москва"},
+            "mar2": {"iata": "LED", "city": "Санкт-Петербург"}}
+
+
+@pytest.mark.parametrize("asked", ["SU10", "su 10", "SU010"])
+def test_parse_matches_number_padded_with_zeros(asked):
+    # Табло пишет «SU 010», человек — «SU10»; номер в снимке — как спросили.
+    other = dict(_su010_item(), flt="1010")
+    snaps = svo.parse({"items": [other, _su010_item()]}, asked, "departure")
+    assert [(s.flight, s.departure.plan) for s in snaps] == [
+        (asked.replace(" ", "").upper(), "2026-12-28T09:20:00+03:00")]
+
+
+def test_parse_ignores_what_is_not_a_flight_number():
+    assert svo.parse({"items": [{"co": None, "flt": None}, _su010_item()]}, "SU", "departure") == []
+
+
+@pytest.mark.parametrize("asked, sent", [
+    ("SU10", "SU010"), ("su 6", "SU006"), ("GF013", "GF013"), ("SU100", "SU100"), ("SU2128", "SU2128")])
+def test_board_search_gets_padded_number(asked, sent):
+    # Поиск табло — подстрокой: на «SU10» оно отдаёт SU1010, SU1056…, но не SU010.
+    assert svo._board_no(asked) == sent
+
+
+def test_fetch_short_number_and_date(monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["search"])
+        later = dict(_su010_item(), dat="2026-12-29T00:00:00+03:00")
+        return httpx.Response(200, json={"items": [_su010_item(), later]})
+
+    init = httpx.AsyncClient.__init__
+    monkeypatch.setattr(httpx.AsyncClient, "__init__",
+                        lambda self, **kw: init(self, transport=httpx.MockTransport(handler), **kw))
+    snaps = asyncio.run(svo.SvoSource().fetch("SU10", "2026-12-28", "departure"))
+    assert seen == ["SU010"]
+    assert [(s.flight, s.date) for s in snaps] == [("SU10", "2026-12-28")]
+
+
 def test_fetch_uses_new_domain_and_follows_redirects():
     """С 2026-10 табло переехало: www.svo.aero/bitrix/timetable → 301 → svo.su/timetable."""
-    import asyncio
-
-    import httpx
-
-    from flight_bot.sources import svo
-
     payload = _payload()
     seen = []
 
@@ -111,7 +152,6 @@ def test_fetch_uses_new_domain_and_follows_redirects():
 
     def init(self, *a, **kw):
         real_init(self, *a, transport=httpx.MockTransport(handler), **kw)
-    import pytest
     mp = pytest.MonkeyPatch()
     mp.setattr(real, "__init__", init)
     try:
