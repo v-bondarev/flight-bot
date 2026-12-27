@@ -55,7 +55,7 @@ _CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 def _plan(raw: Optional[str]) -> Optional[datetime]:
     """«2026.12.27 01:30» → время с поясом Сочи."""
     try:
-        return datetime.strptime(raw or "", "%Y.%m.%d %H:%M").replace(tzinfo=MSK)
+        return datetime.strptime(str(raw or ""), "%Y.%m.%d %H:%M").replace(tzinfo=MSK)
     except ValueError:
         return None
 
@@ -67,8 +67,12 @@ def _actual(plan: datetime, item: dict) -> datetime:
         return plan
     at = plan.replace(hour=int(m[1]), minute=int(m[2]))
     new = re.match(r"^(\d\d)\.(\d\d)$", str(item.get("newDate") or ""))
-    if not new:      # дату табло пишет только при переносе на другой день; 23:55 → 00:05 — следующий
-        return at + timedelta(days=1) if at < plan - timedelta(hours=20) else at
+    if not new:      # дату табло пишет только при переносе; мелкий сдвиг через полночь распознаём сами
+        if at < plan - timedelta(hours=20):                                 # 23:55 → 00:05
+            return at + timedelta(days=1)
+        if at > plan + timedelta(hours=20) and not item.get("oldTime"):     # 00:10 → 23:55, раньше плана
+            return at - timedelta(days=1)
+        return at
     try:
         at = at.replace(month=int(new[2]), day=int(new[1]))
     except ValueError:
@@ -85,22 +89,23 @@ def _iso(at: Optional[datetime]) -> Optional[str]:
 
 
 def _window(raw: object, anchor: datetime) -> tuple:
-    """«22:30-00:50» → начало и конец; конец не позже вылета, поэтому считаем от него назад."""
+    """«22:30-00:50» → начало и конец, считая назад от вылета. Вылетел раньше срока —
+    конец окна может оказаться чуть позже вылета."""
     start, _, end = str(raw or "").partition("-")
 
-    def before(clock: str, limit: datetime) -> Optional[datetime]:
+    def before(clock: str, limit: datetime, slack: int = 0) -> Optional[datetime]:
         m = _CLOCK_RE.match(clock.strip())
         if not m:
             return None
         at = limit.replace(hour=int(m[1]), minute=int(m[2]))
-        return at if at <= limit else at - timedelta(days=1)
-    finish = before(end, anchor)
+        return at if at <= limit + timedelta(hours=slack) else at - timedelta(days=1)
+    finish = before(end, anchor, slack=3)
     return before(start, finish or anchor), finish
 
 
 def _place(direction: str) -> tuple:
     """(IATA, город) по надписи табло; незнакомый город — без кода."""
-    raw = " ".join((direction or "").split()).upper()
+    raw = " ".join(str(direction or "").split()).upper()
     iata = PLACES.get(raw) or airports.iata(raw) or ""
     return iata, airports.city(iata) or raw.title()
 
@@ -120,8 +125,9 @@ def _other_side(iata: str, clock: object, own: datetime, before: bool) -> Leg:
 
 def _numbers(item: dict) -> set:
     """Номер рейса и кодшеры: на вылете они списком, на прилёте строкой."""
-    share = item.get("codeschare") or []
-    return {canon(str(n)) for n in [item.get("flightNumber") or "", *([share] if isinstance(share, str) else share)]}
+    share = item.get("codeschare")
+    share = share if isinstance(share, list) else [share]
+    return {canon(str(n)) for n in [item.get("flightNumber"), *share] if n}
 
 
 def build(item: dict, wanted: str, direction: str) -> Optional[FlightSnapshot]:
@@ -132,7 +138,7 @@ def build(item: dict, wanted: str, direction: str) -> Optional[FlightSnapshot]:
     low = status.lower()
     at = _actual(plan, item)
     departing = direction == "departure"
-    done = low.startswith(DEPARTED if departing else ARRIVED)
+    done = low.startswith(DEPARTED + ARRIVED if departing else ARRIVED)
     own = Leg(plan=_iso(plan), est=_iso(at) if at != plan and not done else None, fact=_iso(at) if done else None)
     iata, city = _place(item.get("direction") or "")
     checkin, boarding = Checkin(), Boarding()
@@ -185,7 +191,8 @@ class AerSource(FlightSource):
     async def _board(self, day: str) -> dict:
         payload = json.loads(await self.fetcher.get(
             BASE_URL, {"day_departure": day, "day_arrival": day}, headers={"Bx-ajax": "true"}))
-        if not isinstance(payload, dict) or not {"DEPARTURE", "ARRIVAL"} <= payload.keys():
+        if not isinstance(payload, dict) or not all(
+                isinstance(payload.get(side), list) for side in ("DEPARTURE", "ARRIVAL")):
             raise ValueError("табло Сочи: незнакомый ответ")
         return payload
 
@@ -195,7 +202,7 @@ class AerSource(FlightSource):
         if date:
             shifts = [(datetime.fromisoformat(date).date() - today).days]
         else:
-            shifts = [0, 1, -1]
+            shifts = [0, 1]      # вчерашние рейсы поиск всё равно отбрасывает
         found = {}
         for shift in shifts:
             if shift not in DAYS:

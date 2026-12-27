@@ -154,10 +154,10 @@ def test_dates_outside_the_board_are_not_requested(source):
     assert source.fetcher.calls == []
 
 
-def test_without_date_all_three_days(source):
+def test_without_date_today_and_tomorrow(source):
     got = asyncio.run(source.fetch("SU1133"))
     assert [s.date for s in got] == ["2026-12-27", "2026-12-28"]
-    assert [c[0] for c in source.fetcher.calls] == ["today", "tomorrow", "yesterday"]
+    assert [c[0] for c in source.fetcher.calls] == ["today", "tomorrow"]
 
 
 def test_html_or_foreign_json_is_an_error_not_an_empty_board(source):
@@ -197,3 +197,44 @@ def test_fetcher_passes_header_on_both_own_hops():
     f = Fetcher(ru_proxy_url="socks5://p", client_factory=factory)
     asyncio.run(f.get("https://aer.aero/", headers={"Bx-ajax": "true"}))
     assert seen == [(None, "true"), ("socks5://p", "true")]
+
+
+def test_earlier_than_plan_across_midnight():
+    early = dict(timeArrivalFull="2026.12.28 00:10", time="23:55", newDate=None, oldTime=False)
+    assert one("EY857", "arrival", **early).arrival.fact == "2026-12-27T23:55:00+03:00"
+    assert one("SU1133", **early).departure.fact == "2026-12-27T23:55:00+03:00"
+    # А задержка почти на сутки в пределах дня остаётся задержкой.
+    late = one("DP329", **dict(early, oldTime="00:10"))
+    assert late.departure.est == "2026-12-28T23:55:00+03:00"
+
+
+def test_early_departure_keeps_boarding_on_the_same_day():
+    s = one("EY858", time="13:05")
+    assert s.boarding.finish_fact == "2026-12-27T13:12:00+03:00"
+    assert s.boarding.start_fact == "2026-12-27T12:49:00+03:00"
+
+
+def test_status_flapping_does_not_repeat_checkin_push():
+    from flight_bot.poller import keep_known
+    checkin = one("DP323")
+    delayed = keep_known(checkin, one("DP323", status="Задержан"))
+    assert delayed.checkin.start_fact == checkin.checkin.start_fact
+    again = keep_known(delayed, one("DP323"))
+    assert not any("Началась" in x for x in diff_snapshots(checkin, delayed) + diff_snapshots(delayed, again))
+    boarding = keep_known(again, one("DP323", status="Посадка"))
+    assert "Началась посадка" in "\n".join(diff_snapshots(again, boarding))
+    hidden = keep_known(boarding, one("DP323", status="Задержан"))
+    assert not any("Началась" in x for x in diff_snapshots(hidden, keep_known(hidden, one("DP323", status="Посадка"))))
+
+
+@pytest.mark.parametrize("junk", [5, True, {"a": 1}, [None, 7]])
+def test_one_broken_row_does_not_hide_the_board(junk):
+    good = FX["today"]["DEPARTURE"][1]
+    bad = dict(good, codeschare=junk, timeArrivalFull=junk, direction=junk, time=junk, timeCheckIn=junk)
+    assert len(aer.parse({"DEPARTURE": [bad, good]}, "SU1133", "departure")) == 1
+
+
+@pytest.mark.parametrize("status", ["Задержан", "Задерживается"])
+def test_delayed_words_of_all_boards(status):
+    now = datetime(2026, 12, 27, 11, 20, tzinfo=timezone.utc)
+    assert countdown(one("DP330", "arrival", status=status), now).startswith("До прилёта")
