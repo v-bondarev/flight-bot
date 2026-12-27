@@ -6,6 +6,8 @@ www.svo.aero/bitrix/timetable/ отвечает 301 → svo.su/timetable/):
     → {"items": [ {co:{code}, flt, dat, mar1, mar2, t_st/t_et/..., term, gate_id} ]}
 
 Ключ не нужен, антибота нет. Поиск на стороне табло нестрогий — фильтруем сами.
+Номер короче трёх цифр табло дополняет нулями («SU 010») и ищет подстрокой: «SU10»
+даёт SU1010, SU1056…, но не SU010. Поэтому спрашиваем с нулями, сверяем без них.
 Маппинг план/оценка/факт по сторонам выверен на боевом flight_watch.py сайта.
 """
 from __future__ import annotations
@@ -15,6 +17,7 @@ from typing import List, Optional
 
 from flight_bot.models import Boarding, Checkin, FlightSnapshot, Leg
 from flight_bot.sources.base import FlightSource
+from flight_bot.sources.led import canon
 
 BASE_URL = "https://svo.su/timetable/"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -29,8 +32,14 @@ def _port(node: Optional[dict]) -> dict:
     }
 
 
-def _shape(item: dict, direction: str) -> FlightSnapshot:
-    """Один item табло → нормализованный снапшот.
+def _board_no(flight_no: str) -> str:
+    """«SU10» → «SU010», как пишет табло; не похоже на номер — без изменений."""
+    no = canon(flight_no)
+    return f"{no[:2]}{no[2:].zfill(3)}" if no else flight_no
+
+
+def _shape(item: dict, direction: str, flight: str) -> FlightSnapshot:
+    """Один item табло → нормализованный снапшот. flight — номер, как его спросили.
 
     mar1…mar5 — маршрут В ПОРЯДКЕ ПОЛЁТА для обоих направлений: на табло
     вылета mar1 = SVO, на табло прилёта mar1 = аэропорт отправления, а SVO —
@@ -59,7 +68,7 @@ def _shape(item: dict, direction: str) -> FlightSnapshot:
         departure, arrival = own, mar
 
     return FlightSnapshot(
-        flight=f"{co.get('code', '')}{item.get('flt', '')}".strip(),
+        flight=flight,
         date=(item.get("dat") or "")[:10],
         direction=direction,
         origin_iata=origin["iata"],
@@ -97,11 +106,14 @@ def _shape(item: dict, direction: str) -> FlightSnapshot:
 def parse(payload: dict, flight_no: str, direction: str = "departure") -> List[FlightSnapshot]:
     """Чистый парсер ответа табло — без сети, отсюда тестируемость."""
     wanted = flight_no.replace(" ", "").upper()
+    number = canon(wanted)
+    if not number:
+        return []
     out: List[FlightSnapshot] = []
     for item in payload.get("items") or []:
-        code = (item.get("co") or {}).get("code", "")
-        if f"{code}{item.get('flt', '')}".upper() == wanted:
-            out.append(_shape(item, direction))
+        code = (item.get("co") or {}).get("code") or ""
+        if canon(f"{code}{item.get('flt') or ''}") == number:
+            out.append(_shape(item, direction, wanted))
     return out
 
 
@@ -120,7 +132,7 @@ class SvoSource(FlightSource):
         import httpx  # ленивый импорт: тесты парсера не тянут сеть
 
         query = urllib.parse.urlencode(
-            {"search": flight_no, "direction": direction, "perPage": "50"}
+            {"search": _board_no(flight_no), "direction": direction, "perPage": "50"}
         )
         headers = {"Accept": "application/json", "User-Agent": UA}
         # follow_redirects: следующий переезд табло не должен ронять источник (301 → ошибка).
