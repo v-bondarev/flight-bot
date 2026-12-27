@@ -171,18 +171,21 @@ class Fetcher:
     def proxy_blocked(self) -> bool:
         return self._blocked("proxy")
 
-    async def _via(self, proxy: Optional[str], url: str, params: Optional[dict]) -> str:
-        async with self._factory(proxy=proxy, headers={"User-Agent": UA},
+    async def _via(self, proxy: Optional[str], url: str, params: Optional[dict],
+                   headers: Optional[dict] = None) -> str:
+        async with self._factory(proxy=proxy, headers={"User-Agent": UA, **(headers or {})},
                                  follow_redirects=True, verify=SSL_CONTEXT) as client:
             r = await client.get(url, params=params,
                                  timeout=httpx.Timeout(self._timeout, connect=self._connect))
             r.raise_for_status()
             return r.text
 
-    async def get(self, url: str, params: Optional[dict] = None) -> str:
+    async def get(self, url: str, params: Optional[dict] = None,
+                  headers: Optional[dict] = None) -> str:
+        """headers — для своих ступеней; scrape.do их не передаёт."""
         if not self.direct_blocked:
             try:
-                got = await self._via(None, url, params)
+                got = await self._via(None, url, params, headers)
             except _HOP_ERRORS:
                 if not (self.ru_proxy_url or self.api_key):
                     raise
@@ -192,7 +195,7 @@ class Fetcher:
                 return got
         if self.ru_proxy_url and not self.proxy_blocked:
             try:
-                got = await self._via(self.ru_proxy_url, url, params)
+                got = await self._via(self.ru_proxy_url, url, params, headers)
             except _HOP_ERRORS:
                 if not self.api_key:
                     raise

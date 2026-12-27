@@ -79,6 +79,27 @@ def expiry_message(row: sqlite3.Row, seen: bool) -> str:
     return f"{ic('tracking-stopped')} Перестал следить за {row['flight']} {when}: {why}"
 
 
+def keep_known(prev: FlightSnapshot, curr: FlightSnapshot) -> FlightSnapshot:
+    """Не терять то, что табло уже показало, а потом скрыло: иначе возвращение
+    пришло бы повторным пушем."""
+    if curr.departure.fact:
+        return curr
+    if curr.source == "dme.ru" and prev.gate and not curr.gate:
+        # Бегущая строка табло показывает выход не на каждом опросе.
+        return dataclasses.replace(curr, gate=prev.gate)
+    if curr.source == prev.source == "aer.aero" and curr.direction == "departure":
+        # Фазы у Сочи видны только из статуса: «Регистрация» → «Задержан» → «Регистрация».
+        return dataclasses.replace(
+            curr,
+            checkin=dataclasses.replace(
+                curr.checkin, start_fact=curr.checkin.start_fact or prev.checkin.start_fact,
+                finish_fact=curr.checkin.finish_fact or prev.checkin.finish_fact),
+            boarding=dataclasses.replace(
+                curr.boarding, start_fact=curr.boarding.start_fact or prev.boarding.start_fact,
+                finish_fact=curr.boarding.finish_fact or prev.boarding.finish_fact))
+    return curr
+
+
 async def _fetch(conn: sqlite3.Connection, row: sqlite3.Row) -> Optional[FlightSnapshot]:
     try:
         last = storage.get_last(conn, row["id"])
@@ -149,6 +170,7 @@ async def poll_external_once(conn: sqlite3.Connection, now: datetime,
                 continue
             previous = storage.get_external_last(row)
             if previous is not None:
+                current = keep_known(previous, current)
                 changes = diff_snapshots(previous, current)
                 if changes:
                     storage.add_external_event(conn, row["id"], update_message(current, changes))
@@ -169,12 +191,8 @@ async def _handle(conn: sqlite3.Connection, send: Send, row: sqlite3.Row,
         storage.set_next(conn, sub_id, wake_at(row["date"], epoch, near))
         return
     prev = storage.get_last(conn, sub_id)
-    if (prev is not None and curr.source == "dme.ru" and prev.gate and not curr.gate
-            and not curr.departure.fact):
-        # Бегущая строка табло (DME) показывает выход не на каждом опросе: пропавший
-        # выход не стираем, иначе его возвращение пришло бы повторным пушем.
-        curr = dataclasses.replace(curr, gate=prev.gate)
     if prev is not None:
+        curr = keep_known(prev, curr)
         changes = diff_snapshots(prev, curr)
         if changes:
             await send(row["chat_id"], update_message(curr, changes), row["thread_id"])

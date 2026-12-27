@@ -105,7 +105,9 @@ def countdown(s: FlightSnapshot, now: datetime) -> str:
                 return "До вылета " + human(dp - now)
         ar = _dt(s.arrival.est or s.arrival.plan)
         # Табло прилёта (DXB, BAH) про вылет молчит: «в пути» — только если вылет был.
-        airborne = s.departure.fact or (s.departure.est or s.departure.plan)
+        # «Задержан» без факта вылета — плановое время прошло, но самолёт мог не вылететь.
+        airborne = s.departure.fact or ((s.departure.est or s.departure.plan)
+                                        and not s.status.lower().startswith("задерж"))
         if ar and ar > now:
             return ("В пути, до прилёта " if airborne else "До прилёта ") + human(ar - now)
         return "Заходит на посадку" if airborne else ""

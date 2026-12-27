@@ -381,3 +381,20 @@ def test_search_reports_sources_that_failed(monkeypatch):
     monkeypatch.setattr(registry, "SOURCES", [_Board("svo.aero", [_snap("2026-10-14", source="svo.aero")])])
     got = asyncio.run(registry.search("GF014", today=TODAY))
     assert len(got) == 1 and got.down == set()
+
+
+def test_search_takes_missing_side_from_schedule(monkeypatch):
+    """Табло прилёта без времени вылета: план берём из уже спрошенного расписания."""
+    planned = FlightSnapshot(
+        flight="EY857", date="2026-10-15", direction="departure", origin_iata="AUH", dest_iata="AER",
+        status="", source="aerodatabox.com", departure=Leg(plan="2026-10-15T08:40:00+04:00"),
+        arrival=Leg(plan="2026-10-15T12:25:00+03:00", est="2026-10-15T12:00:00+03:00"))
+    board = dataclasses.replace(planned, direction="arrival", source="aer.aero", departure=Leg(),
+                                arrival=Leg(plan="2026-10-15T12:20:00+03:00"))
+    _setup(monkeypatch, [board], _Schedule([planned]))
+    got = asyncio.run(registry.search("EY857", today=TODAY))
+    assert [(s.source, s.departure.plan, s.arrival) for s in got] == [
+        ("aer.aero", "2026-10-15T08:40:00+04:00", board.arrival)]
+    # Другой маршрут под тем же номером — не подставляем.
+    _setup(monkeypatch, [board], _Schedule([dataclasses.replace(planned, origin_iata="DXB")]))
+    assert asyncio.run(registry.search("EY857", today=TODAY))[0].departure.plan is None

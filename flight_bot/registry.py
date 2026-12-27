@@ -18,7 +18,8 @@ from typing import Dict, List, Optional, Tuple
 from flight_bot import airports, health, storage
 from flight_bot.config import Settings
 from flight_bot.http import SharedFetch, describe
-from flight_bot.models import FlightRoute, FlightSnapshot
+from flight_bot.models import FlightRoute, FlightSnapshot, Leg
+from flight_bot.sources.aer import AerSource
 from flight_bot.sources.aerodatabox import HORIZON_DAYS, AeroDataBoxSource
 from flight_bot.sources.airlabs import AirlabsSource
 from flight_bot.sources.bah import BahSource
@@ -47,7 +48,7 @@ log = logging.getLogger("flight_bot.registry")
 
 # Настроенные табло. Добавление источника = одна строка здесь.
 SOURCES: List[FlightSource] = [SvoSource(), DmeSource(), LedSource(), VkoSource(),
-                               DxbSource(), BahSource()]
+                               DxbSource(), BahSource(), AerSource()]
 
 # Расписание на даты вперёд (AeroDataBox). Не в SOURCES: запрос платный, в опрос
 # подписок не ходит — только в поиск дат (search), с кэшем на SCHEDULE_TTL_SEC.
@@ -61,7 +62,7 @@ SCHEDULE_BUDGET = 60
 SCHEDULE_BUDGET_WINDOW_SEC = 31 * 86400
 _budget_conn: Optional[sqlite3.Connection] = None   # без базы платных запросов нет
 # Аэропорты наших табло: рейс сюда (а не отсюда) ищем на табло прилёта.
-BOARD_IATA = {"SVO", "DME", "VKO", "LED", "DXB", "BAH"}
+BOARD_IATA = {"SVO", "DME", "VKO", "LED", "DXB", "BAH", "AER"}
 
 # Поиск в чате: табло медленнее этого считаем пустым, а не ждём его минутами
 # (Пулково через scrape.do — около минуты). Опрос подписок без лимита.
@@ -97,7 +98,8 @@ def configure(settings: Settings, conn: Optional[sqlite3.Connection] = None) -> 
     from flight_bot.http import Renderer
     for src in SOURCES:
         if hasattr(src, "fetcher"):
-            src.fetcher.api_key = settings.scrapedo_api_key
+            if getattr(src, "paid_reserve", True):
+                src.fetcher.api_key = settings.scrapedo_api_key
             src.fetcher.ru_proxy_url = settings.ru_proxy_url
         if hasattr(src, "renderer"):
             src.renderer = Renderer(settings.render_url, cache_sec=settings.render_cache_sec)
@@ -288,6 +290,19 @@ def scheduled(flight_no: str, date: str) -> Optional[FlightSnapshot]:
     return next((s for s in map(_board_side, _cached(flight_no) or []) if s.date == date), None)
 
 
+def _fill_other_side(s: FlightSnapshot, planned: List[FlightSnapshot]) -> FlightSnapshot:
+    """Табло DXB, BAH и часть рейсов AER не знают времени другого аэропорта. Расписание
+    при поиске уже спрошено — берём оттуда план пустой стороны, без нового запроса."""
+    if s.departure.plan and s.arrival.plan:
+        return s
+    p = next((p for p in planned if (p.date, p.direction) == (s.date, s.direction)
+              and (p.origin_iata, p.dest_iata) == (s.origin_iata, s.dest_iata)), None)
+    if p is None:
+        return s
+    return dataclasses.replace(s, departure=s.departure if s.departure.plan else Leg(plan=p.departure.plan),
+                               arrival=s.arrival if s.arrival.plan else Leg(plan=p.arrival.plan))
+
+
 async def search(flight_no: str, today: Optional[date] = None) -> Found:
     """Даты для подписки: сегодня…+HORIZON_DAYS. Табло богаче (стойки, выход),
     поэтому его снимок на дату главнее; расписание добирает даты, которых на
@@ -295,9 +310,10 @@ async def search(flight_no: str, today: Optional[date] = None) -> Found:
     today = today or datetime.now(MSK).date()
     last = (today + timedelta(days=HORIZON_DAYS)).isoformat()
     found, planned = await asyncio.gather(probe(flight_no), schedule(flight_no))
-    boards = upcoming(found, today)
+    planned = [_board_side(s) for s in planned]
+    boards = [_fill_other_side(s, planned) for s in upcoming(found, today)]
     have = {s.date for s in boards}
-    extra = [s for s in upcoming([_board_side(s) for s in planned], today)
+    extra = [s for s in upcoming(planned, today)
              if s.date not in have]
     return Found(sorted((s for s in boards + extra if s.date <= last), key=lambda s: s.date),
                  found.down)
